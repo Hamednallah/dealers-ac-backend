@@ -1,111 +1,52 @@
-# Dealers AC Backend System
+# Dealers Auto Center backend
 
-![Java 21](https://img.shields.io/badge/Java-21-orange.svg)
-![Spring Boot 3](https://img.shields.io/badge/Spring%20Boot-3.2.4-brightgreen.svg)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-blue.svg)
-![MongoDB](https://img.shields.io/badge/MongoDB-6.0-green.svg)
-![Docker](https://img.shields.io/badge/Docker-Enabled-blue.svg)
+A multi-tenant dealer and vehicle inventory API, built as a modular monolith with Java 21, Spring Boot 3, PostgreSQL and MongoDB.
 
-A robust, production-grade Multi-Tenant Dealer and Vehicle Inventory Management Backend.
-Designed as a **Modular Monolith** using Clean Architecture principles that enforces strict domain boundaries while offering horizontal scalability.
+It began as a two-day technical assessment. The parts worth reading are how it keeps tenants apart and how it stops two people from buying the same car.
 
----
+## Design decisions
 
-## 📚 Documentation
+| Problem | Decision | Cost |
+|---|---|---|
+| One database, many tenants | `tenant_id` on every row, bound to the request through a `ThreadLocal` | Isolation depends on application code, not on database row-level security |
+| Two buyers, one car | `POST /vehicles/{id}/checkout` reserves for 15 minutes with JPA optimistic locking; the loser gets `409` | The client must handle the conflict |
+| Abandoned checkouts | A scheduled sweeper returns expired reservations every 60 seconds | A hold can last up to a minute longer than promised |
+| Logging out with stateless JWT | HS256 tokens with a `jti` that can be revoked | Each request checks the revocation list |
+| Audit without slowing writes | Append-only entries in MongoDB through AOP | A second store to run |
+| Email and SMS | Spring application events, sent after the sale | Events live in memory, so a crash can lose one |
 
-Before diving into the code, review the core design decisions:
+More detail: [architecture](docs/architecture_design.md), [database schema](docs/database_schema.md).
 
-- [System Architecture](docs/architecture_design.md) — Multi-tenancy strategy, concurrency control, and security.
-- [Database Schema](docs/database_schema.md) — Entity relations, ERD, and Flyway migration history.
+## Run it
 
----
-
-## ✨ Key Features
-
-- **Multi-Tenant Isolation:** Secure `tenant_id` column discriminators bound to a `ThreadLocal` context wrapper filtering requests via the `X-Tenant-Id` header.
-- **Checkout Reservation Pattern:** `POST /vehicles/{id}/checkout` reserves a vehicle for **15 minutes** using JPA Optimistic Locking (`@Version`), atomically preventing two users from buying the same car simultaneously. Returns `409 Conflict` to the losing thread.
-- **Reservation Sweeper:** A `@Scheduled` background job runs every 60 seconds to automatically release expired reservations back to `AVAILABLE`.
-- **Stateless Security:** HS256 JWT Authentication with a `jti` blacklist strategy for explicitly revoking tokens.
-- **Resilience & Rate Limiting:** IP-based Bucket4j token-bucket rate limiting out-of-the-box.
-- **NoSQL Audit Trail:** High-performance, append-only auditing stored in **MongoDB** via AOP, decoupling observability from transactional load.
-- **Asynchronous Event Bus:** Spring Application Events decouple the request flow, allowing async Mailgun/Twilio dispatches for `VEHICLE_SOLD` triggers.
-- **Automated CI/CD:** GitHub Actions pipeline running tests and pushing verified builds.
-- **Integration Testing:** Testcontainers lifecycle with real ephemeral PostgreSQL databases.
-
----
-
-## 🚀 Quick Start (Local Development)
-
-### Prerequisites
-
-- Java 21+
-- Docker & Docker Compose
-- Maven 3.9+
-
-### 1. Configure the Environment
+Needs Java 21, Maven 3.9 and Docker.
 
 ```bash
-cp .env.example .env
-```
-
-Update `JWT_SECRET` inside `.env` with a secure base64 string.
-
-### 2. Boot the Database Layer
-
-```bash
+cp .env.example .env          # set JWT_SECRET to a base64 string
 docker-compose up -d db mongodb
-```
-
-Flyway migrations run automatically on startup and structure the schema.
-
-### 3. Start the Application
-
-```bash
 mvn spring-boot:run
 ```
 
-API docs available at: 👉 **[http://localhost:8080/swagger-ui.html](http://localhost:8080/swagger-ui.html)**
+Swagger UI: http://localhost:8080/swagger-ui.html
 
----
-
-## 🔄 Checkout API Flow
+## Checkout flow
 
 ```
-1. Client calls:  POST /vehicles/{id}/checkout
-                  → Status: RESERVED_PENDING_PAYMENT
-                  → reservation_expires_at = now + 15min
-
-2. Client calls:  PATCH /vehicles/{id}  { "status": "SOLD" }
-                  → Vehicle is sold, reservation cleared
-
-3. If no action:  VehicleReservationSweeper reverts → AVAILABLE after 15min
+POST  /vehicles/{id}/checkout            -> RESERVED_PENDING_PAYMENT, expires in 15 minutes
+PATCH /vehicles/{id} {"status":"SOLD"}   -> sold, reservation cleared
+no action                                -> sweeper sets it back to AVAILABLE
 ```
 
----
-
-## 🏗️ Testing Strategy
-
-- **Unit tests:** Mockito for pure domain isolation (`mvn test`).
-- **Integration tests:** Unified [BaseIntegrationTest](src/test/java/com/dealersac/inventory/BaseIntegrationTest.java) context using Testcontainers with PostgreSQL and MongoDB.
-- **Coverage:** **>80% combined coverage** across core business modules.
+## Tests
 
 ```bash
-# Run all unit tests (no Docker needed)
-mvn test
-
-# Run everything including integration tests (requires Docker)
-mvn verify
+mvn test      # unit tests, no Docker
+mvn verify    # adds integration tests on PostgreSQL and MongoDB with Testcontainers
 ```
 
----
-
-## 🔒 Access Controls & RBAC
+## Roles
 
 | Role | Access |
-|------|--------|
-| `TENANT_USER` | CRUD on dealers/vehicles scoped to their own `X-Tenant-Id` |
-| `GLOBAL_ADMIN` | Cross-tenant aggregation: `GET /admin/dealers/countBySubscription` |
-
----
-
-*Authored for the Dealers AC Technical Assessment.*
+|---|---|
+| `TENANT_USER` | Dealers and vehicles of its own tenant |
+| `GLOBAL_ADMIN` | Cross-tenant report: `GET /admin/dealers/countBySubscription` |
